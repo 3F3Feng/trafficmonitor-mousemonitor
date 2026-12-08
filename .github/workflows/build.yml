@@ -1,0 +1,41 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  msvc:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        arch: [x64, Win32]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build -A ${{ matrix.arch }}
+      - name: Build
+        run: cmake --build build --config Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MouseMonitor-${{ matrix.arch }}
+          path: build/Release/MouseMonitor.dll
+
+  mingw:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Cross-build with zig
+        run: |
+          pip install ziglang
+          python -m ziglang c++ -target x86_64-windows-gnu -shared -O2 -std=c++17 \
+            -o MouseMonitor.dll src/MouseMonitor.cpp -Iinclude \
+            -lwinhttp -lsetupapi -lhid -lgdi32 -luser32 -lgdiplus -ldwrite -lole32
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MouseMonitor-zig-x64
+          path: MouseMonitor.dll

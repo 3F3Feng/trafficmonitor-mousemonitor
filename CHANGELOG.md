@@ -1,0 +1,14 @@
+# Changelog
+
+## 1.1.0
+- Settings moved into `MouseMonitor.ini` (colours, DPI range/hue, poll intervals, device ids).
+- Device support generalised from two hard-coded PIDs to any SteelSeries HID collection on the
+  vendor usage page; both battery command bytes (`0xD2` wireless / `0x92` wired) are tried and
+  the working one is remembered.
+- Battery percentage falls back to a raw percentage when a firmware does not use 5 % steps.
+- SteelSeries GG device id auto-detection (`gg_device_id = 0`) and configurable REST port.
+
+## 1.0.0
+- First working build: battery percentage with a green fill bar plus charging bolt, and the
+  active DPI with a full-width hue-coded fill.
+- Text rendered through GDI+ with ClearType so it matches the native TrafficMonitor items.
