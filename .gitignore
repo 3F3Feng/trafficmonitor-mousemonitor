@@ -1,5 +1,6 @@
 # build output
 *.dll
+*.exe
 *.lib
 *.exp
 *.pdb
