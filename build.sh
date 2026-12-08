@@ -5,6 +5,7 @@
 set -e
 cd "$(dirname "$0")"
 ARCH="${1:-x86_64}"
+[ "$ARCH" = "i686" ] && ARCH=x86
 [ -d .venv ] || { python3 -m venv .venv && .venv/bin/pip install -q ziglang; }
 . .venv/bin/activate
 python3 -m ziglang c++ -target "$ARCH-windows-gnu" -shared -O2 -std=c++17 \
