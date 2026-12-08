@@ -522,6 +522,67 @@ static bool ReadDpi(int deviceId, int* cpi, long* code, long* level, char* err, 
 }
 
 // ------------------------------------------------------------------ worker ---
+// Minimal GET against the local GG endpoint (self-signed cert, so the usual flags apply).
+static std::string HttpGetLite(int port, const wchar_t* path, bool* ok)
+{
+    std::string out;
+    *ok = false;
+    HINTERNET sess = WinHttpOpen(L"MouseMonitor/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!sess) return out;
+    HINTERNET conn = WinHttpConnect(sess, L"127.0.0.1", (INTERNET_PORT)port, 0);
+    if (!conn) { WinHttpCloseHandle(sess); return out; }
+    HINTERNET req = WinHttpOpenRequest(conn, L"GET", path, NULL, WINHTTP_NO_REFERER,
+                                       WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!req) { WinHttpCloseHandle(conn); WinHttpCloseHandle(sess); return out; }
+    DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                     SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+    WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
+    WinHttpSetTimeouts(req, 500, 500, 500, 500);
+    if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(req, NULL)) {
+        DWORD avail = 0;
+        do {
+            avail = 0;
+            if (!WinHttpQueryDataAvailable(req, &avail) || avail == 0) break;
+            if (out.size() + avail > 1024 * 1024) break;
+            size_t old = out.size();
+            out.resize(old + avail);
+            DWORD read = 0;
+            if (!WinHttpReadData(req, &out[old], avail, &read)) { out.resize(old); break; }
+            out.resize(old + read);
+        } while (avail > 0);
+        *ok = !out.empty();
+    }
+    WinHttpCloseHandle(req); WinHttpCloseHandle(conn); WinHttpCloseHandle(sess);
+    return out;
+}
+
+// /devices lists every GG device with a numeric id.  Pick the first connected one whose
+// deviceTypeName is "Mouse": that id is what /device/<id>/configurations needs.
+static int DiscoverGgDeviceId(int port)
+{
+    bool ok = false;
+    std::string body = HttpGetLite(port, L"/devices", &ok);
+    if (!ok) return 0;
+    int found = 0;
+    size_t pos = 0;
+    while ((pos = body.find("\"id\":", pos)) != std::string::npos) {
+        size_t numStart = pos + 5;
+        long id = strtol(body.c_str() + numStart, nullptr, 10);
+        size_t segEnd = body.find("\"id\":", numStart + 1);
+        if (segEnd == std::string::npos) segEnd = body.size();
+        std::string seg = body.substr(numStart, segEnd - numStart);
+        bool isMouse = seg.find("\"deviceTypeName\":\"Mouse\"") != std::string::npos ||
+                       seg.find("\"type\":1") != std::string::npos;
+        bool connected = seg.find("\"connected\":1") != std::string::npos;
+        if (id > 0 && isMouse && connected) { found = (int)id; break; }
+        pos = numStart;
+    }
+    if (found) LogW(L"gg discover: device id %d", found);
+    return found;
+}
+
 // SteelSeries GG exposes one REST device id per connected device and the numbering is not
 // stable across machines, so when gg_device_id=0 in the ini we remember the id that worked
 // and otherwise sweep the low range until a device answers with a resolution table.
@@ -531,6 +592,7 @@ static bool ReadDpiAuto(int* cpi, long* code, long* level, char* err, int errCap
     int cand[10];
     int n = 0;
     int primary = g_cfg.ggDeviceId > 0 ? g_cfg.ggDeviceId : g_ggDev;
+    if (primary <= 0 && g_cfg.ggDeviceId == 0) primary = DiscoverGgDeviceId(g_cfg.ggPort);
     if (primary > 0) cand[n++] = primary;
     if (g_cfg.ggDeviceId == 0)
         for (int id = 1; id <= 8 && n < 10; id++)
