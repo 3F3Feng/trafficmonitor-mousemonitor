@@ -19,7 +19,8 @@
 
 ## 安装
 
-1. 下载与你的 `TrafficMonitor.exe` **位宽一致**的 `MouseMonitor.dll`（x64 版 TM 用 x64 插件）。
+0. 从 [Releases](https://github.com/3F3Feng/trafficmonitor-mousemonitor/releases) 下载 `MouseMonitor-x64.zip` 或 `MouseMonitor-x86.zip`。
+1. 解压得到与你的 `TrafficMonitor.exe` **位宽一致**的 `MouseMonitor.dll`（x64 版 TM 用 x64 插件）。
 2. 放到 `TrafficMonitor.exe` 同目录的 `plugins\` 下，例如 `D:\Documents\TrafficMonitor\plugins\MouseMonitor.dll`。
 3. 把 `MouseMonitor.ini` 放到同一个目录（可选，不放就用默认值）。
 4. 重启 TrafficMonitor → 右键任务栏 → 显示设置 → 勾选 `鼠标电量` / `鼠标 DPI`。
