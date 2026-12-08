@@ -1,0 +1,27 @@
+# build output
+*.dll
+*.lib
+*.exp
+*.pdb
+*.obj
+build/
+.venv/
+__pycache__/
+
+# local screenshots / captures (only assets/ is published)
+docs/*.png
+shot*.png
+tm_shot.png
+!assets/
+
+# upstream snapshot + local tarballs (fetch from the TM repo instead)
+TrafficMonitor-1.86/
+tm.tar.gz
+
+# scratch
+*.log
+probe_*.ps1
+cfg_*.ini
+win_config*.ini
+app_config.ini
+MouseMonitor.log
