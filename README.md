@@ -41,7 +41,8 @@
 | `text_color` | `255,255,255` | 文字颜色 |
 | `vid` | `0x1038` | 鼠标 USB vendor id |
 | `gg_port` | `9252` | GG / Engine REST 端口 |
-| `gg_device_id` | `0` | GG 设备 id；`0` = 自动探测 |
+| `usage_page` / `usage` | `0xFFC0` / `0x01` | 电量所在的 HID 集合（厂商自定义页） |
+| `gg_device_id` | `0` | GG 设备 id；`0` = 从 `/devices` 自动探测 |
 | `interval_ms` | `3000` | 轮询间隔（最小 1000） |
 
 ## 兼容性
@@ -49,6 +50,16 @@
 设计上不绑定具体型号：电量走「任意 SteelSeries HID 集合 + 厂商 usage page」，两种查询命令都会试，
 成功的那种会被记住；DPI 走 GG 的 REST 接口，设备 id 自动探测。因此同品牌的 Aerox / Rival / Prime / Sensei
 系列只要固件用同一套 HID 协议和 GG 接口就能读到。
+
+### 换传感器怎么办
+
+内置的「DPI 编码 → CPI」表来自 TrueMove Air（Aerox 系列共用）。如果你的鼠标传感器不同，
+日志里会出现 `dpi: unknown code 27`，把对应关系写进 ini 即可，不必改代码：
+
+```ini
+[dpi]
+table = 4:400, 9:800, 13:1200, 27:2600, 38:3900
+```
 
 实测过：**Aerox 5 Wireless**（dongle `0x1852`，有线 `0x1854`）。
 其它型号没有硬件可测，请附上 `MouseMonitor.log` 提 issue——日志里记录了设备 PID、两条命令的应答和 GG 返回的原始 JSON。

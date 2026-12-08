@@ -117,10 +117,15 @@ struct Settings
     double   hueHigh     = 0.0;                 // degrees, red
     double   sat         = 0.90;
     double   val         = 0.62;
+    // optional extra/override rows for models whose sensor uses other DPI codes,
+    // written as "code:cpi, code:cpi" in [dpi] table
+    std::vector<std::pair<long, int>> dpiOverrides;
     COLORREF textColor   = RGB(255, 255, 255);
 
     // device
     unsigned vid         = 0x1038;              // SteelSeries
+    unsigned usagePage   = 0xFFC0;              // vendor collection, battery reports
+    unsigned usage       = 0x01;
     int      ggPort      = 9252;                // SteelSeries GG / Engine REST port
     int      ggDeviceId  = 0;                   // 0 = auto-detect through /device/<id>
 
@@ -182,11 +187,23 @@ static void LoadSettings()
     g_cfg.val         = IniDouble(L"display", L"brightness", 0.62);
     g_cfg.textColor   = IniColor(L"display", L"text_color", RGB(255, 255, 255));
     g_cfg.vid         = (unsigned)IniInt(L"device", L"vid", 0x1038);
+    g_cfg.usagePage   = (unsigned)IniInt(L"device", L"usage_page", 0xFFC0);
+    g_cfg.usage       = (unsigned)IniInt(L"device", L"usage", 0x01);
     g_cfg.ggPort      = IniInt(L"device", L"gg_port", 9252);
     g_cfg.ggDeviceId  = IniInt(L"device", L"gg_device_id", 0);
     g_cfg.refreshMs   = IniInt(L"poll", L"interval_ms", 3000);
     if (g_cfg.refreshMs < 1000) g_cfg.refreshMs = 1000;
     g_cfg.battStaleMs = IniInt(L"poll", L"stale_ms", 8000);
+    g_cfg.dpiOverrides.clear();
+    wchar_t map[512] = L"";
+    GetPrivateProfileStringW(L"dpi", L"table", L"", map, 512, IniPath().c_str());
+    for (wchar_t* tok = wcstok(map, L",; "); tok; tok = wcstok(nullptr, L",; ")) {
+        wchar_t* colon = wcschr(tok, L':');
+        if (!colon) continue;
+        long code = wcstol(tok, nullptr, 0);
+        int cpi = (int)wcstol(colon + 1, nullptr, 0);
+        if (cpi > 0) g_cfg.dpiOverrides.push_back(std::make_pair(code, cpi));
+    }
     LogW(L"settings: batt_fill=%d dpi_fill=%d dpi=%d..%d hue=%.0f..%.0f sat=%.2f val=%.2f "
          L"vid=%04X port=%d dev=%d every=%dms stale=%dms",
          (int)g_cfg.batteryFill, (int)g_cfg.dpiFill, g_cfg.dpiMin, g_cfg.dpiMax,
@@ -248,7 +265,7 @@ static std::wstring FindVendorCollection(USHORT* outPid, USHORT* outIn, USHORT* 
             if (HidD_GetPreparsedData(h, &pp) && pp) {
                 HIDP_CAPS caps{};
                 if (HidP_GetCaps(pp, &caps) == HIDP_STATUS_SUCCESS &&
-                    caps.UsagePage == 0xFFC0 && caps.Usage == 0x01) {
+                    caps.UsagePage == (USHORT)g_cfg.usagePage && caps.Usage == (USHORT)g_cfg.usage) {
                     result = detail->DevicePath;
                     *outPid = attr.ProductID;
                     *outIn = caps.InputReportByteLength;
@@ -289,7 +306,7 @@ static bool ReadBattery(BYTE cmd, int* percent, bool* charging, char* raw, int r
 {
     HidHandle dev = OpenHid();
     if (dev.h == INVALID_HANDLE_VALUE) {
-        snprintf(err, errCap, "no 0xFFC0 vendor collection for VID 1038");
+        snprintf(err, errCap, "no vendor collection page=0x%04X usage=0x%02X vid=0x%04X", g_cfg.usagePage, g_cfg.usage, g_cfg.vid);
         return false;
     }
     if (dev.outLen < 65 || dev.inLen < 65) {
@@ -429,9 +446,12 @@ static bool ReadBatteryAuto(int* percent, bool* charging, char* raw, int rawCap,
 
 static int CodeToCpi(long code)
 {
+    for (size_t i = 0; i < g_cfg.dpiOverrides.size(); i++)
+        if (g_cfg.dpiOverrides[i].first == code) return g_cfg.dpiOverrides[i].second;
     for (size_t i = 0; i < sizeof(kDpiTable) / sizeof(kDpiTable[0]); i++) {
         if (kDpiTable[i].code == code) return kDpiTable[i].cpi;
     }
+    LogW(L"dpi: unknown code %ld (add \"table = %ld:<cpi>\" to [dpi] in MouseMonitor.ini)", code, code);
     return -1;
 }
 
