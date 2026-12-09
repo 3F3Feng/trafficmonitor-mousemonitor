@@ -29,6 +29,8 @@
 - 切换后立刻发 `0x51 0x00` 存进鼠标板载内存，断电、换电脑都不丢
 - 显示值随即更新，菜单里的勾同步移动
 
+![右键菜单切换 DPI](assets/menu.png)
+
 ## 安装
 
 0. 从 [Releases](https://github.com/3F3Feng/trafficmonitor-mousemonitor/releases) 下载 `MouseMonitor-x64.zip` 或 `MouseMonitor-x86.zip`。
