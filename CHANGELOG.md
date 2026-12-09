@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.1
+- The SteelSeries GG REST port is no longer hard-coded. GG reassigns it on every start, so a
+  fixed `gg_port` silently broke the DPI item after a reboot (`connect err=12002/12029`).
+  `gg_port = 0` (default) now reads the live address from
+  `%ProgramData%\SteelSeries\GG\coreProps.json` (`encryptedAddress`) and re-reads it whenever
+  the DPI poll runs, so restarting GG no longer needs a TrafficMonitor restart.
+
 ## 1.1.0
 - Settings moved into `MouseMonitor.ini` (colours, DPI range/hue, poll intervals, device ids).
 - Device support generalised from two hard-coded PIDs to any SteelSeries HID collection on the

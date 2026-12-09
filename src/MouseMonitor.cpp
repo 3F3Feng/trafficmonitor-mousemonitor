@@ -173,6 +173,45 @@ static COLORREF IniColor(const wchar_t* sec, const wchar_t* key, COLORREF def)
     return def;
 }
 
+// GG writes its live REST address into coreProps.json on every start, e.g.
+// {"encryptedAddress":"127.0.0.1:9391","ggEncryptedAddress":"127.0.0.1:6327","address":"127.0.0.1:9377"}
+// The port is NOT stable across restarts, so read it instead of trusting a constant.
+static int GgPortFromCoreProps()
+{
+    static const wchar_t* kPaths[] = {
+        L"C:\\ProgramData\\SteelSeries\\GG\\coreProps.json",
+        L"C:\\ProgramData\\SteelSeries\\SteelSeries Engine 3\\coreProps.json"};
+    for (int i = 0; i < 2; i++) {
+        HANDLE h = CreateFileW(kPaths[i], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            LogW(L"coreProps: open %s failed err=%lu", kPaths[i], GetLastError());
+            continue;
+        }
+        char buf[2048] = "";
+        DWORD got = 0;
+        ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr);
+        CloseHandle(h);
+        std::string s(buf, got);
+        wchar_t hex[80] = L"";
+        int nHex = 0;
+        for (int k = 0; k < 24 && k < (int)got; k++) nHex += swprintf(hex + nHex, 80 - nHex, L"%02X ", (unsigned char)buf[k]);
+        LogW(L"coreProps[%s]: read=%lu hex=%s", kPaths[i], got, hex);
+        size_t p = s.find("\"encryptedAddress\"");
+        if (p == std::string::npos) continue;
+        size_t q0 = s.find('"', p + 18);            // opening quote of the value
+        if (q0 == std::string::npos) continue;
+        size_t q1 = s.find('"', q0 + 1);             // closing quote
+        if (q1 == std::string::npos) continue;
+        std::string addr = s.substr(q0 + 1, q1 - q0 - 1);   // "127.0.0.1:9391"
+        size_t colon = addr.rfind(':');
+        if (colon == std::string::npos) continue;
+        long port = strtol(addr.c_str() + colon + 1, nullptr, 10);
+        if (port > 0 && port < 65536) return (int)port;
+    }
+    return 0;
+}
+
 static void LoadSettings()
 {
     g_cfg.batteryFill = IniInt(L"display", L"battery_fill", 1) != 0;
@@ -189,7 +228,14 @@ static void LoadSettings()
     g_cfg.vid         = (unsigned)IniInt(L"device", L"vid", 0x1038);
     g_cfg.usagePage   = (unsigned)IniInt(L"device", L"usage_page", 0xFFC0);
     g_cfg.usage       = (unsigned)IniInt(L"device", L"usage", 0x01);
-    g_cfg.ggPort      = IniInt(L"device", L"gg_port", 9252);
+    // 0 = read the live address out of GG's coreProps.json (the port is reassigned on
+    // every GG start, so a hard-coded value breaks after a reboot).
+    g_cfg.ggPort      = IniInt(L"device", L"gg_port", 0);
+    if (g_cfg.ggPort <= 0) {
+        int discovered = GgPortFromCoreProps();
+        LogW(L"gg port discovery: %d", discovered);
+        g_cfg.ggPort = discovered > 0 ? discovered : 9252;
+    }
     g_cfg.ggDeviceId  = IniInt(L"device", L"gg_device_id", 0);
     g_cfg.refreshMs   = IniInt(L"poll", L"interval_ms", 3000);
     if (g_cfg.refreshMs < 1000) g_cfg.refreshMs = 1000;
@@ -609,6 +655,14 @@ static int DiscoverGgDeviceId(int port)
 static int g_ggDev = 0;
 static bool ReadDpiAuto(int* cpi, long* code, long* level, char* err, int errCap)
 {
+    // GG reassigns its REST port on every start; re-read it so a GG restart does not
+    // require restarting TrafficMonitor.
+    int live = GgPortFromCoreProps();
+    if (live > 0 && live != g_cfg.ggPort) {
+        LogW(L"gg port %d -> %d", g_cfg.ggPort, live);
+        g_cfg.ggPort = live;
+        g_ggDev = 0;
+    }
     int cand[10];
     int n = 0;
     int primary = g_cfg.ggDeviceId > 0 ? g_cfg.ggDeviceId : g_ggDev;
@@ -1236,7 +1290,7 @@ public:
         case TMI_DESCRIPTION: return L"\u9F20\u6807\u7535\u91CF\u4E0EDPI\uFF08\u8D5B\u777F\u58EB SteelSeries HID + GG\uFF09";
         case TMI_AUTHOR: return L"schaefer";
         case TMI_COPYRIGHT: return L"MIT License";
-        case TMI_VERSION: return L"1.1.0";
+        case TMI_VERSION: return L"1.1.1";
         case TMI_URL: return L"https://github.com/zhongyang219/TrafficMonitorPlugins";
         default: return L"";
         }
