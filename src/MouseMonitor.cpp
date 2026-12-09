@@ -93,6 +93,17 @@ static CRITICAL_SECTION g_stateCs;
 static wchar_t g_battValue[64] = L"--";
 static wchar_t g_dpiValue[64] = L"--";
 static wchar_t g_tooltip[256] = L"";
+
+// DPI preset table mirrored from GG (sensor codes, same encoding as the 0x6D
+// sensitivity packet so a rewrite only has to change the active-index byte).
+static long  g_dpiCodes[8] = {0};
+static int   g_dpiCodeCount = 0;
+static int   g_dpiActiveIdx = -1;   // level we believe the mouse is on
+static long  g_dpiGgActive = -1;    // last active_level_index GG reported
+static DWORD g_dpiWriteAt = 0;      // when we last wrote a level ourselves
+#ifdef MOUSEMON_SELFTEST
+static bool  g_selftestDone = false;
+#endif
 static volatile LONG g_stop = 0;
 static HANDLE g_stopEvent = NULL;
 static HANDLE g_thread = NULL;
@@ -131,6 +142,9 @@ struct Settings
 
     // polling
     int      refreshMs   = 3000;
+#ifdef MOUSEMON_SELFTEST
+    int      selftestLevel = -1;
+#endif
     int      battStaleMs = 8000;
 };
 static Settings g_cfg;
@@ -238,6 +252,9 @@ static void LoadSettings()
     }
     g_cfg.ggDeviceId  = IniInt(L"device", L"gg_device_id", 0);
     g_cfg.refreshMs   = IniInt(L"poll", L"interval_ms", 3000);
+#ifdef MOUSEMON_SELFTEST
+    g_cfg.selftestLevel = IniInt(L"dpi", L"selftest_level", -1);
+#endif
     if (g_cfg.refreshMs < 1000) g_cfg.refreshMs = 1000;
     g_cfg.battStaleMs = IniInt(L"poll", L"stale_ms", 8000);
     g_cfg.dpiOverrides.clear();
@@ -344,6 +361,109 @@ static HidHandle OpenHid()
     r.inLen = inLen ? inLen : 65;
     r.outLen = outLen ? outLen : 65;
     return r;
+}
+
+// Write the sensitivity packet: 0x2D on the cable, 0x6D through the 2.4 GHz
+// dongle (same opcode with the 0x40 wireless flag).  Payload is
+// [count][active][sensor code per preset]; the device echoes the command byte on
+// the config interface, which we treat as the ACK.
+static bool SendSensitivity(int selected, const long* codes, int count, char* err, int errCap)
+{
+    if (count < 1 || count > 5 || selected < 0 || selected >= count) {
+        snprintf(err, errCap, "bad table (count=%d selected=%d)", count, selected);
+        return false;
+    }
+    HidHandle dev = OpenHid();
+    if (dev.h == INVALID_HANDLE_VALUE) {
+        snprintf(err, errCap, "no vendor collection page=0x%04X usage=0x%02X", g_cfg.usagePage, g_cfg.usage);
+        return false;
+    }
+    if (dev.outLen < 65 || dev.inLen < 65) {
+        snprintf(err, errCap, "unexpected report lengths in=%u out=%u", dev.inLen, dev.outLen);
+        CloseHandle(dev.h);
+        return false;
+    }
+
+    BYTE outBuf[65] = {0};
+    outBuf[0] = 0x00;                                  // report id
+    outBuf[1] = (dev.pid == 0x1854) ? 0x2D : 0x6D;     // dongle needs the 0x40 flag
+    outBuf[2] = (BYTE)count;
+    outBuf[3] = (BYTE)selected;
+    for (int i = 0; i < count; i++) outBuf[4 + i] = (BYTE)(codes[i] & 0xFF);
+
+    HANDLE evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!evt) { CloseHandle(dev.h); return false; }
+
+    bool acked = false;
+    char lastErr[96] = "no ack";
+    for (int attempt = 0; attempt < 3 && !acked; attempt++) {
+        OVERLAPPED wov{};
+        wov.hEvent = evt;
+        ResetEvent(evt);
+        DWORD written = 0;
+        BOOL w = WriteFile(dev.h, outBuf, sizeof(outBuf), &written, &wov);
+        if (!w && GetLastError() == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(evt, 400) == WAIT_OBJECT_0)
+                w = GetOverlappedResult(dev.h, &wov, &written, FALSE);
+            else
+                CancelIoEx(dev.h, &wov);
+        }
+        if (!w) {
+            DWORD e = GetLastError();
+            snprintf(lastErr, sizeof(lastErr), "write err=%lu", e);
+            if (e == ERROR_INVALID_PARAMETER) break;
+            Sleep(120);
+            continue;
+        }
+
+        DWORD readDeadline = NowMs() + 500;
+        while (NowMs() < readDeadline) {
+            BYTE inBuf[65] = {0};
+            OVERLAPPED rov{};
+            rov.hEvent = evt;
+            ResetEvent(evt);
+            DWORD got = 0;
+            BOOL r = ReadFile(dev.h, inBuf, sizeof(inBuf), &got, &rov);
+            if (!r) {
+                if (GetLastError() != ERROR_IO_PENDING) break;
+                if (WaitForSingleObject(evt, 60) != WAIT_OBJECT_0) { CancelIoEx(dev.h, &rov); break; }
+                if (!GetOverlappedResult(dev.h, &rov, &got, FALSE)) break;
+            }
+            if (got >= 2 && inBuf[1] == outBuf[1]) {
+                acked = true;
+                LogW(L"dpi write ack: %02X %02X", inBuf[0], inBuf[1]);
+                break;
+            }
+        }
+        if (!acked) Sleep(150);
+    }
+
+    // Commit to the onboard flash (rivalcfg save_command, wireless form 0x51 0x00),
+    // otherwise the level only lives until the mouse powers down.
+    if (acked) {
+        BYTE saveBuf[65] = {0};
+        saveBuf[0] = 0x00;
+        saveBuf[1] = (dev.pid == 0x1854) ? 0x11 : 0x51;
+        saveBuf[2] = 0x00;
+        OVERLAPPED sov{};
+        sov.hEvent = evt;
+        ResetEvent(evt);
+        DWORD sw = 0;
+        BOOL sres = WriteFile(dev.h, saveBuf, sizeof(saveBuf), &sw, &sov);
+        if (!sres && GetLastError() == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(evt, 400) == WAIT_OBJECT_0)
+                sres = GetOverlappedResult(dev.h, &sov, &sw, FALSE);
+            else
+                CancelIoEx(dev.h, &sov);
+        }
+        LogW(L"dpi save %02X 00 -> %s", saveBuf[1], sres ? L"sent" : L"failed");
+        Sleep(120);
+    }
+
+    if (!acked) snprintf(err, errCap, "%s after 3 attempts", lastErr);
+    CloseHandle(evt);
+    CloseHandle(dev.h);
+    return acked;
 }
 
 // one bounded attempt cycle: repeatedly issue the battery command until the
@@ -575,6 +695,27 @@ static bool ReadDpi(int deviceId, int* cpi, long* code, long* level, char* err, 
                         *cpi = c;
                         *code = c0;
                         *level = lvl;
+                        // Mirror the whole preset table so the right-click menu can
+                        // resend it verbatim with a different active index.
+                        long codes[8];
+                        int cnt = 0;
+                        for (int i = 1; i <= 8; i++) {
+                            char rk[32];
+                            snprintf(rk, sizeof(rk), "resolution_%d", i);
+                            long v = 0;
+                            if (!FindJsonInt(text, br, rk, &v, NULL)) break;
+                            codes[cnt++] = v;
+                        }
+                        EnterCriticalSection(&g_stateCs);
+                        g_dpiCodeCount = cnt;
+                        for (int i = 0; i < cnt; i++) g_dpiCodes[i] = codes[i];
+                        // Take GG's index only when it really moved: right after our own
+                        // HID write GG keeps serving the old value from its cache.
+                        if (g_dpiGgActive != lvl) {
+                            g_dpiGgActive = lvl;
+                            g_dpiActiveIdx = (int)lvl;
+                        }
+                        LeaveCriticalSection(&g_stateCs);
                         ok = true;
                     }
                 }
@@ -687,6 +828,35 @@ static void UpdateTooltip()
     LeaveCriticalSection(&g_stateCs);
 }
 
+// Switch the onboard preset: resend the mirrored table with a different active
+// index, then keep our own index until GG reports a different one (GG caches the
+// last value it pushed and does not notice writes made behind its back).
+static bool SetDpiLevel(int idx)
+{
+    long codes[8];
+    int count = 0;
+    EnterCriticalSection(&g_stateCs);
+    count = g_dpiCodeCount;
+    for (int i = 0; i < count && i < 8; i++) codes[i] = g_dpiCodes[i];
+    LeaveCriticalSection(&g_stateCs);
+
+    char err[128] = "";
+    if (!SendSensitivity(idx, codes, count, err, sizeof(err))) {
+        LogW(L"dpi switch %d failed: %S", idx, err);
+        return false;
+    }
+
+    EnterCriticalSection(&g_stateCs);
+    g_dpiActiveIdx = idx;
+    g_dpiWriteAt = NowMs();
+    int cpi = CodeToCpi(codes[idx]);
+    if (cpi > 0) swprintf(g_dpiValue, 64, L"%d", cpi);
+    LeaveCriticalSection(&g_stateCs);
+    UpdateTooltip();
+    LogW(L"dpi switch -> level %d (code=%ld, %d presets)", idx, codes[idx], count);
+    return true;
+}
+
 static DWORD WINAPI WorkerProc(LPVOID)
 {
     LogW(L"worker started");
@@ -724,11 +894,23 @@ static DWORD WINAPI WorkerProc(LPVOID)
             long code = 0, level = 0;
             char err[200] = "";
             if (ReadDpiAuto(&cpi, &code, &level, err, sizeof(err))) {
+                int shown = cpi;
                 EnterCriticalSection(&g_stateCs);
-                swprintf(g_dpiValue, 64, L"%d", cpi);
+                if (g_dpiActiveIdx >= 0 && g_dpiActiveIdx < g_dpiCodeCount) {
+                    int local = CodeToCpi(g_dpiCodes[g_dpiActiveIdx]);
+                    if (local > 0) shown = local;
+                }
+                swprintf(g_dpiValue, 64, L"%d", shown);
                 LeaveCriticalSection(&g_stateCs);
                 g_lastDpiOk = now;
-                LogW(L"dpi ok: %d (code=%ld level=%ld)", cpi, code, level);
+                LogW(L"dpi ok: %d (code=%ld level=%ld)", shown, code, level);
+#ifdef MOUSEMON_SELFTEST
+                if (!g_selftestDone && g_cfg.selftestLevel >= 0) {
+                    g_selftestDone = true;
+                    LogW(L"selftest: switching to level %d", g_cfg.selftestLevel);
+                    SetDpiLevel(g_cfg.selftestLevel);
+                }
+#endif
             } else {
                 if (now - g_lastDpiOk > 15000) {
                     EnterCriticalSection(&g_stateCs);
@@ -1201,6 +1383,24 @@ public:
     bool IsCustomDraw() const override { return true; }
     int GetItemWidth() const override { return kDpiItemWidth; }
 
+    // Right-clicking the item is left to the host: it opens its own context menu,
+    // which already contains one entry per DPI preset (see the command API of
+    // CMousePlugin).  Building a popup menu ourselves from inside the host's
+    // mouse handler proved fragile, so we only log the event.
+    int OnMouseEvent(MouseEventType type, int x, int y, void* hWnd, int flag) override
+    {
+        (void)hWnd; (void)flag;
+        if (type == MT_RCLICKED) {
+            int count = 0, active = -1;
+            EnterCriticalSection(&g_stateCs);
+            count = g_dpiCodeCount;
+            active = g_dpiActiveIdx;
+            LeaveCriticalSection(&g_stateCs);
+            LogW(L"rclick dpi item at %d,%d presets=%d active=%d", x, y, count, active);
+        }
+        return 0;   // host shows its own menu
+    }
+
     // fixed width: widest plausible value, so changing digits never resizes the item
     int GetItemWidthEx(void* hDC) const override
     {
@@ -1290,7 +1490,7 @@ public:
         case TMI_DESCRIPTION: return L"\u9F20\u6807\u7535\u91CF\u4E0EDPI\uFF08\u8D5B\u777F\u58EB SteelSeries HID + GG\uFF09";
         case TMI_AUTHOR: return L"schaefer";
         case TMI_COPYRIGHT: return L"MIT License";
-        case TMI_VERSION: return L"1.1.1";
+        case TMI_VERSION: return L"1.2.0";
         case TMI_URL: return L"https://github.com/zhongyang219/TrafficMonitorPlugins";
         default: return L"";
         }
@@ -1304,6 +1504,46 @@ public:
         return m_tip;
     }
 
+    // ---- plugin commands: one per DPI preset, shown in the host's context menu ----
+    int GetCommandCount() override
+    {
+        EnterCriticalSection(&g_stateCs);
+        int n = g_dpiCodeCount;
+        LeaveCriticalSection(&g_stateCs);
+        return n;
+    }
+
+    const wchar_t* GetCommandName(int index) override
+    {
+        if (index < 0 || index >= 8) return nullptr;
+        long code = 0; int count = 0, active = -1;
+        EnterCriticalSection(&g_stateCs);
+        count = g_dpiCodeCount;
+        active = g_dpiActiveIdx;
+        if (index < count) code = g_dpiCodes[index];
+        LeaveCriticalSection(&g_stateCs);
+        if (index >= count || count <= 0) return nullptr;
+        int cpi = CodeToCpi(code);
+        if (cpi > 0) swprintf(m_cmdName[index], 48, L"DPI %d", cpi);
+        else swprintf(m_cmdName[index], 48, L"DPI code %ld", code);
+        return m_cmdName[index];
+    }
+
+    int IsCommandChecked(int index) override
+    {
+        EnterCriticalSection(&g_stateCs);
+        int active = g_dpiActiveIdx;
+        LeaveCriticalSection(&g_stateCs);
+        return index == active ? 1 : 0;
+    }
+
+    void OnPluginCommand(int index, void* hWnd, void* para) override
+    {
+        (void)hWnd; (void)para;
+        LogW(L"command %d selected", index);
+        SetDpiLevel(index);
+    }
+
     void OnInitialize(ITrafficMonitor* app) override
     {
         (void)app;
@@ -1314,6 +1554,7 @@ private:
     CBatteryItem m_battery;
     CDpiItem m_dpi;
     mutable wchar_t m_tip[256] = L"";
+    wchar_t m_cmdName[8][48] = {};
 };
 
 // ------------------------------------------------------------------ exports ---

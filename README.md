@@ -7,15 +7,27 @@
 
 - `⚡100%` — 电量，绿色背景按百分比从左向右填充，充电时数字左边多一个闪电
 - `DPI 800` — 当前 DPI，整项铺底色，色相随数值从绿（低）到红（高）连续变化
+- 右键 → `MouseMonitor` 子菜单 → 直接选档切换 DPI（当前档带勾）
 
 ## 数据从哪来
 
 | 项目 | 来源 | 说明 |
 | --- | --- | --- |
 | 电量 | USB HID 直读 | SteelSeries 厂商页 `usage page 0xFFC0 / usage 0x01`，65 字节报文，只发只读查询（`0xD2` 无线 / `0x92` 有线） |
-| DPI | SteelSeries GG REST | `https://127.0.0.1:9252/device/<id>/configurations`，读 `active_level_index` 再查 `resolution_<n>` |
+| DPI | SteelSeries GG REST | `/device/<id>/configurations`，读 `active_level_index` 再查 `resolution_<n>`；端口从 `coreProps.json` 现取 |
+| 切 DPI | SteelSeries HID 直写 | `0x6D`（无线）/`0x2D`（有线）整表回写 + `0x51 0x00`（无线）/`0x11 0x00`（有线）存板载 flash |
 
-插件**不写入**任何设备设置：不改 DPI、不改灯效、不改 Windows 配置，只做只读查询。没有 GG 时电量照常显示，DPI 显示 `--`。
+除了右键菜单里主动选档，插件**不写入**任何设备设置：不改灯效、不改按键映射、不改 Windows 配置。
+没有 GG 时电量照常显示，DPI 显示 `--`（但档位表读不到时菜单里也就没有可选项）。
+
+## 切换 DPI
+
+右键任务栏上的 `DPI` 项 → `Plugins / 插件` 子菜单里是 `MouseMonitor`，展开就是当前读到的全部档位
+（比如 `400 / 800 / 1200 / 2400 / 3200`），当前档带勾，点一下即切换：
+
+- 档位表和档位值全部来自设备本身，插件不会改你设的 CPI 数值，只改「哪一档生效」
+- 切换后立刻发 `0x51 0x00` 存进鼠标板载内存，断电、换电脑都不丢
+- 显示值随即更新，菜单里的勾同步移动
 
 ## 安装
 
@@ -41,7 +53,7 @@
 | `saturation` / `brightness` | `0.90` / `0.62` | 色带饱和度 / 明度 |
 | `text_color` | `255,255,255` | 文字颜色 |
 | `vid` | `0x1038` | 鼠标 USB vendor id |
-| `gg_port` | `9252` | GG / Engine REST 端口 |
+| `gg_port` | `0` | GG / Engine REST 端口，`0` = 从 `coreProps.json` 现取 |
 | `usage_page` / `usage` | `0xFFC0` / `0x01` | 电量所在的 HID 集合（厂商自定义页） |
 | `gg_device_id` | `0` | GG 设备 id；`0` = 从 `/devices` 自动探测 |
 | `interval_ms` | `3000` | 轮询间隔（最小 1000） |
