@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.1
+- **Pick the right device when several SteelSeries peripherals are connected.** The plugin now
+  enumerates every collection that matches VID + vendor usage page, logs each one
+  (`hid candidate 0: pid=1852 in=65 out=65 ...`), and only accepts a candidate that actually
+  answers the battery query - a keyboard that carries the same vendor page stays silent and is
+  skipped instead of being mistaken for the mouse.
+- New `[device] pid` and `[device] path_contains` options pin a specific device; `path_contains`
+  distinguishes two mice of the same model.  With a single candidate nothing changes.
+
 ## 1.2.0
 - **Switch DPI presets from the right-click menu.** Right-click the DPI item, open the
   `MouseMonitor` submenu and pick a preset; the current one is checked. The plugin resends the

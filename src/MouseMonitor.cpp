@@ -137,6 +137,8 @@ struct Settings
     unsigned vid         = 0x1038;              // SteelSeries
     unsigned usagePage   = 0xFFC0;              // vendor collection, battery reports
     unsigned usage       = 0x01;
+    int      pidFilter   = 0;                   // 0 = any SteelSeries device that answers
+    std::wstring pathContains;                  // optional substring of the HID device path
     int      ggPort      = 9252;                // SteelSeries GG / Engine REST port
     int      ggDeviceId  = 0;                   // 0 = auto-detect through /device/<id>
 
@@ -244,6 +246,12 @@ static void LoadSettings()
     g_cfg.usage       = (unsigned)IniInt(L"device", L"usage", 0x01);
     // 0 = read the live address out of GG's coreProps.json (the port is reassigned on
     // every GG start, so a hard-coded value breaks after a reboot).
+    g_cfg.pidFilter   = IniInt(L"device", L"pid", 0);
+    {
+        wchar_t tmp[512] = L"";
+        GetPrivateProfileStringW(L"device", L"path_contains", L"", tmp, 512, IniPath().c_str());
+        g_cfg.pathContains = tmp;
+    }
     g_cfg.ggPort      = IniInt(L"device", L"gg_port", 0);
     if (g_cfg.ggPort <= 0) {
         int discovered = GgPortFromCoreProps();
@@ -292,13 +300,31 @@ struct HidHandle
     USHORT outLen = 0;
 };
 
-static std::wstring FindVendorCollection(USHORT* outPid, USHORT* outIn, USHORT* outOut)
+struct HidCand
 {
-    std::wstring result;
+    std::wstring path;
+    USHORT pid   = 0;
+    USHORT inLen = 0;
+    USHORT outLen = 0;
+};
+
+static std::wstring ShortHidPath(const std::wstring& p)
+{
+    size_t i = p.rfind(L'\\');
+    return i == std::wstring::npos ? p : p.substr(i + 1);
+}
+
+// One SteelSeries machine rarely has exactly one vendor collection: keyboards and other
+// peripherals can carry usage page 0xFFC0 as well, and with two mice plugged in nothing in
+// the descriptor says which one is the mouse.  So enumerate every candidate, log it, and
+// only trust a device that actually answers the battery query.
+static std::vector<HidCand> EnumVendorCollections()
+{
+    std::vector<HidCand> list;
     GUID hidGuid;
     HidD_GetHidGuid(&hidGuid);
     HDEVINFO devInfo = SetupDiGetClassDevsW(&hidGuid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-    if (devInfo == INVALID_HANDLE_VALUE) return result;
+    if (devInfo == INVALID_HANDLE_VALUE) return list;
 
     for (DWORD i = 0; i < 64; i++) {
         SP_DEVICE_INTERFACE_DATA ifData{};
@@ -329,13 +355,12 @@ static std::wstring FindVendorCollection(USHORT* outPid, USHORT* outIn, USHORT* 
                 HIDP_CAPS caps{};
                 if (HidP_GetCaps(pp, &caps) == HIDP_STATUS_SUCCESS &&
                     caps.UsagePage == (USHORT)g_cfg.usagePage && caps.Usage == (USHORT)g_cfg.usage) {
-                    result = detail->DevicePath;
-                    *outPid = attr.ProductID;
-                    *outIn = caps.InputReportByteLength;
-                    *outOut = caps.OutputReportByteLength;
-                    HidD_FreePreparsedData(pp);
-                    CloseHandle(h);
-                    break;
+                    HidCand c;
+                    c.path = detail->DevicePath;
+                    c.pid = attr.ProductID;
+                    c.inLen = caps.InputReportByteLength;
+                    c.outLen = caps.OutputReportByteLength;
+                    list.push_back(c);
                 }
                 HidD_FreePreparsedData(pp);
             }
@@ -343,23 +368,134 @@ static std::wstring FindVendorCollection(USHORT* outPid, USHORT* outIn, USHORT* 
         CloseHandle(h);
     }
     SetupDiDestroyDeviceInfoList(devInfo);
-    return result;
+    return list;
 }
+
+// Ask this candidate for the battery level and see whether it answers.  The mouse replies
+// within a few milliseconds; a keyboard that merely exposes the vendor page stays silent.
+static bool CandidateAnswersBattery(const HidCand& c, BYTE* answeredCmd)
+{
+    if (c.outLen < 65 || c.inLen < 65) return false;
+    HANDLE h = CreateFileW(c.path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OVERLAPPED, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ev) { CloseHandle(h); return false; }
+
+    static const BYTE kProbeCmds[] = { 0xD2, 0x92 };
+    bool hit = false;
+    for (BYTE cmd : kProbeCmds) {
+        if (hit) break;
+        BYTE outBuf[65] = {0};
+        outBuf[0] = 0x00;
+        outBuf[1] = cmd;
+        OVERLAPPED wov{};
+        wov.hEvent = ev;
+        ResetEvent(ev);
+        DWORD written = 0;
+        BOOL w = WriteFile(h, outBuf, sizeof(outBuf), &written, &wov);
+        if (!w && GetLastError() == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(ev, 300) == WAIT_OBJECT_0)
+                w = GetOverlappedResult(h, &wov, &written, FALSE);
+        }
+        if (!w) { CancelIoEx(h, &wov); continue; }
+
+        DWORD deadline = NowMs() + 500;
+        while (NowMs() < deadline && !hit) {
+            BYTE inBuf[65] = {0};
+            OVERLAPPED rov{};
+            rov.hEvent = ev;
+            ResetEvent(ev);
+            DWORD got = 0;
+            BOOL r = ReadFile(h, inBuf, sizeof(inBuf), &got, &rov);
+            if (!r) {
+                if (GetLastError() != ERROR_IO_PENDING) break;
+                if (WaitForSingleObject(ev, 60) != WAIT_OBJECT_0) {
+                    CancelIoEx(h, &rov);
+                    WaitForSingleObject(ev, 40);
+                    continue;
+                }
+                if (!GetOverlappedResult(h, &rov, &got, FALSE)) continue;
+            }
+            if (got >= 2 && inBuf[1] == cmd) { hit = true; if (answeredCmd) *answeredCmd = cmd; }
+        }
+    }
+    CloseHandle(ev);
+    CloseHandle(h);
+    return hit;
+}
+
+// Pick the collection that belongs to the mouse.  `pid` / `path_contains` in [device] force a
+// specific device; otherwise every candidate is probed and the one that answers wins.  The
+// previous pick is remembered by path so the poll loop does not re-probe every cycle.
+static HidCand ChooseVendorCollection()
+{
+    static std::vector<std::wstring> logged;
+    static std::wstring cachedPath;
+
+    std::vector<HidCand> all = EnumVendorCollections();
+    std::vector<std::wstring> sig;
+    for (const auto& c : all) sig.push_back(c.path + L"|" + std::to_wstring(c.pid));
+    if (sig != logged) {
+        logged = sig;
+        for (size_t i = 0; i < all.size(); i++)
+            LogW(L"hid candidate %u: pid=%04X in=%u out=%u %s", (unsigned)i, all[i].pid,
+                 all[i].inLen, all[i].outLen, ShortHidPath(all[i].path).c_str());
+        if (all.empty())
+            LogW(L"hid: no collection matches vid=%04X page=0x%04X usage=0x%02X",
+                 g_cfg.vid, g_cfg.usagePage, g_cfg.usage);
+    }
+
+    std::vector<HidCand> cands;
+    for (const auto& c : all) {
+        if (g_cfg.pidFilter && c.pid != (USHORT)g_cfg.pidFilter) continue;
+        if (!g_cfg.pathContains.empty() && c.path.find(g_cfg.pathContains) == std::wstring::npos) continue;
+        cands.push_back(c);
+    }
+    if (cands.empty() && !all.empty()) {
+        LogW(L"hid: pid/path filter matched nothing, ignoring the filter");
+        cands = all;
+    }
+    if (cands.empty()) { cachedPath.clear(); return HidCand{}; }
+
+    for (const auto& c : cands)
+        if (!cachedPath.empty() && c.path == cachedPath) return c;
+
+    if (cands.size() == 1) {
+        cachedPath = cands[0].path;
+        LogW(L"hid pick: pid=%04X %s (only candidate)", cands[0].pid, ShortHidPath(cands[0].path).c_str());
+        return cands[0];
+    }
+
+    for (const auto& c : cands) {
+        BYTE cmd = 0;
+        if (CandidateAnswersBattery(c, &cmd)) {
+            cachedPath = c.path;
+            LogW(L"hid pick: pid=%04X %s answered 0x%02X", c.pid, ShortHidPath(c.path).c_str(), cmd);
+            return c;
+        }
+        LogW(L"hid skip: pid=%04X %s did not answer the battery query", c.pid, ShortHidPath(c.path).c_str());
+    }
+    cachedPath = cands[0].path;
+    LogW(L"hid pick: nobody answered, falling back to pid=%04X", cands[0].pid);
+    return cands[0];
+}
+
 
 static HidHandle OpenHid()
 {
     HidHandle r;
-    USHORT pid = 0, inLen = 0, outLen = 0;
-    std::wstring path = FindVendorCollection(&pid, &inLen, &outLen);
-    if (path.empty()) return r;
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+    HidCand cand = ChooseVendorCollection();
+    if (cand.path.empty()) return r;
+    HANDLE h = CreateFileW(cand.path.c_str(), GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                            FILE_FLAG_OVERLAPPED, NULL);
     if (h == INVALID_HANDLE_VALUE) return r;
     r.h = h;
-    r.pid = pid;
-    r.inLen = inLen ? inLen : 65;
-    r.outLen = outLen ? outLen : 65;
+    r.pid = cand.pid;
+    r.inLen = cand.inLen ? cand.inLen : 65;
+    r.outLen = cand.outLen ? cand.outLen : 65;
     return r;
 }
 
@@ -1490,7 +1626,7 @@ public:
         case TMI_DESCRIPTION: return L"\u9F20\u6807\u7535\u91CF\u4E0EDPI\uFF08\u8D5B\u777F\u58EB SteelSeries HID + GG\uFF09";
         case TMI_AUTHOR: return L"schaefer";
         case TMI_COPYRIGHT: return L"MIT License";
-        case TMI_VERSION: return L"1.2.0";
+        case TMI_VERSION: return L"1.2.1";
         case TMI_URL: return L"https://github.com/zhongyang219/TrafficMonitorPlugins";
         default: return L"";
         }

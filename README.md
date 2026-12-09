@@ -58,6 +58,8 @@
 | `gg_port` | `0` | GG / Engine REST 端口，`0` = 从 `coreProps.json` 现取 |
 | `usage_page` / `usage` | `0xFFC0` / `0x01` | 电量所在的 HID 集合（厂商自定义页） |
 | `gg_device_id` | `0` | GG 设备 id；`0` = 从 `/devices` 自动探测 |
+| `pid` | `0` | 只接受这个 USB PID；`0` = 接受任何会回电量包的赛睿设备 |
+| `path_contains` | 空 | HID 设备路径里必须包含的子串，用来区分同型号的两只鼠标 |
 | `interval_ms` | `3000` | 轮询间隔（最小 1000） |
 
 ## 兼容性
@@ -65,6 +67,26 @@
 设计上不绑定具体型号：电量走「任意 SteelSeries HID 集合 + 厂商 usage page」，两种查询命令都会试，
 成功的那种会被记住；DPI 走 GG 的 REST 接口，设备 id 自动探测。因此同品牌的 Aerox / Rival / Prime / Sensei
 系列只要固件用同一套 HID 协议和 GG 接口就能读到。
+
+### 插了不止一个赛睿设备
+
+插件不会盲取"第一个匹配的 HID 集合"——那样插上赛睿键盘就可能绑错。它先把所有符合
+`vid` + `usage_page`/`usage` 的集合列出来写进日志：
+
+```
+hid candidate 0: pid=1852 in=65 out=65 hid#vid_1038&pid_1852&mi_03#8&30f9bbb0&0&0000#...
+hid candidate 1: pid=0x1234 in=65 out=0  hid#vid_1038&pid_1234&mi_02#...
+```
+
+然后逐个发一次电量查询，**只采纳真的回了包的那个**，键盘之类的哑候选会被跳过：
+
+```
+hid pick: pid=1852 hid#vid_1038&pid_1852&mi_03#... answered 0xD2
+hid skip: pid=1234 hid#vid_1038&pid_1234&mi_02#... did not answer the battery query
+```
+
+两只鼠标都能回包时按枚举顺序取第一只，想指定就用 `pid`（不同型号）或 `path_contains`
+（同型号，抄日志里的设备路径片段）。选中的路径会记住，不会每轮重新探测。
 
 ### 换传感器怎么办
 
