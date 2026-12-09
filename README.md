@@ -3,7 +3,7 @@
 把无线鼠标的**电量**和当前 **DPI** 放进 [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) 的任务栏，
 样式和它自带的 CPU / 内存 / 硬盘项一致：数值后面按比例铺底色，文字直接压在色块上，没有额外的进度条控件。
 
-![screenshot](assets/screenshot.png)
+![screenshot](assets/zoom.png)
 
 - `⚡100%` — 电量，绿色背景按百分比从左向右填充，充电时数字左边多一个闪电
 - `DPI 800` — 当前 DPI，整项铺底色，色相随数值从绿（低）到红（高）连续变化
